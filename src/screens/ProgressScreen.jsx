@@ -17,7 +17,9 @@ import GradientLayout from '../component/GradientLayout';
 import Header from '../component/Header';
 import BankService from '../services/BankService';
 import { useNavigation } from '@react-navigation/native';
-import { useSelector } from 'react-redux';
+import { useSelector, useDispatch } from 'react-redux';
+import { dashboardHome } from '../component/Commonfunction';
+import { saveUserData } from '../redux/slices/userSlice';
 import LinearGradient from 'react-native-linear-gradient';
 
 const { width, height } = Dimensions.get('window');
@@ -28,6 +30,7 @@ const ProgressScreen = ({ route }) => {
   const navigation = useNavigation();
   const { Time } = route.params;
   const userData = useSelector(state => state.user);
+  const dispatch = useDispatch();
 
   const [timeLeft, setTimeLeft] = useState(120);
   const [status, setStatus] = useState('PENDING');
@@ -150,9 +153,19 @@ const ProgressScreen = ({ route }) => {
           setMessage(response?.data?.Message || '');
           console.log(time)
           if (time === '6') {
+            clearInterval(interval);
+            // Refresh wallet balance in Redux before going home
+            const result = await dashboardHome({ userData });
+            if (result.success) {
+              dispatch(saveUserData({
+                closingbalance: result.data.closingBalance,
+                standingbalance: result.data.standingBalance,
+                commission: result.data.commission,
+                version: '1',
+              }));
+            }
             Alert.alert('Success', response.data.Message || 'Wallet Approved');
             navigation.navigate('MainTabs');
-            clearInterval(interval);
           } else if (time === '7') {
             Alert.alert('Cancelled', response.data.Message || 'Wallet Cancelled');
             navigation.goBack();
