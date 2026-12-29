@@ -9,6 +9,13 @@ const BankService = {
         api.post('/BankDetails',{
             Tokenid,Version,Location
         }),
+    StcPay:(Tokenid, Amount)=>
+        api.post('/StcPay',{
+            Tokenid,
+            Amount,
+            Version: '2',
+            Location: null,
+        }),
     PaymentRequest:(payload)=>
         api.post('/WalletRequest',payload),
      

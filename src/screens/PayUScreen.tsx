@@ -21,7 +21,7 @@ import { useAppSelector } from '../redux/hooks';
 import BankService from '../services/BankService';
 import ViewShot from 'react-native-view-shot';
 import Share from 'react-native-share';
-import CustomButton from '../component/button';
+
 // SMS Listener — Android only
 let SmsListener: any = null;
 try {
@@ -60,24 +60,28 @@ type BankItem = {
 
 const PayUScreen = () => {
   const [amount, setAmount] = useState<string>('');
-  const [reference, setReference] = useState<string>('');
   const [selectedQuickAmount, setSelectedQuickAmount] = useState<number | null>(null);
   const [error, setError] = useState<string>('');
-  const [referenceError, setReferenceError] = useState<string>('');
   const [isLoading, setIsLoading] = useState(false);
-  const [isSubmittingReference, setIsSubmittingReference] = useState(false);
   const [bankList, setBankList] = useState<BankItem[]>([]);
   const [selectedBank, setSelectedBank] = useState<BankItem | null>(null);
   const [bankListLoading, setBankListLoading] = useState(true);
   const viewShotRef = useRef<any>(null);
-
   const smsSubscription = useRef<any>(null);
 
   const isFocused = useIsFocused();
   const navigation = useNavigation<any>();
   const userData = useAppSelector((state: any) => state.user);
 
-  // ── SMS Listener — silently forwards every bank SMS to backend API ────────
+  // Refs to avoid stale closures inside the SMS listener callback
+  const navigationRef = useRef(navigation);
+  const userDataRef   = useRef(userData);
+  const selectedBankRef = useRef<BankItem | null>(null);
+
+  useEffect(() => { navigationRef.current = navigation; }, [navigation]);
+  useEffect(() => { userDataRef.current = userData; },   [userData]);
+
+  // ── SMS Listener ──────────────────────────────────────────────────────────
   const stopSmsListener = useCallback(() => {
     if (smsSubscription.current) {
       smsSubscription.current.remove();
@@ -87,16 +91,58 @@ const PayUScreen = () => {
 
   const startSmsListener = useCallback(async () => {
     if (!SmsListener || Platform.OS !== 'android') return;
+    if (smsSubscription.current) return;
+
     const granted = await requestSmsPermission();
     if (!granted) return;
 
-    smsSubscription.current = SmsListener.addListener((message: any) => {
+    smsSubscription.current = SmsListener.addListener(async (message: any) => {
       const { body } = message;
       if (!body) return;
-      // Forward SMS body to backend — no UI update needed
-      const encoded = encodeURIComponent(body);
-      fetch(`https://onlinerechargeservice.in/App/webservice/WalletAutoMessage2?Response=${encoded}`)
-        .catch(err => console.warn('WalletAutoMessage2 error:', err));
+
+      try {
+        // Step 1: Send SMS to WalletAutoMessage2 and get response
+        const encoded  = encodeURIComponent(body);
+        const res      = await fetch(
+          `https://onlinerechargeservice.in/App/webservice/WalletAutoMessage2?Response=${encoded}`
+        );
+        const text = await res.text();
+
+        // Response format: "Success,<amount>,<refNo>"
+        const parts = text.trim().split(',');
+        if (parts[0]?.toLowerCase() !== 'success' || !parts[2]) return;
+
+        const refNo     = parts[2].trim();
+        const rawAmount = parts[1]?.trim() || '0';
+        // Only integer part — ignore decimals
+        const amount    = String(Math.floor(parseFloat(rawAmount)));
+
+        // Step 2: Call WalletRequest with the real reference number and amount
+        const ud = userDataRef.current;
+        const payload = {
+          Tokenid:    ud.tokenid,
+          RequestTo:  'Admin',
+          Amount:     amount,
+          SecAmt:     null,
+          Mode:       4,
+          Bankid:     selectedBankRef.current?.Bankid,
+          WalletType: 1,
+          RefrenceNo: refNo,
+          Remark:     'PayU UPI Payment',
+          Response:   null,
+          Version:    Platform.OS === 'android' ? Platform.Version.toString() : '1',
+          Location:   ud.Location || ud.location || null,
+        };
+
+        const walletRes  = await BankService.PaymentRequest(payload);
+        const walletTime = walletRes.data.Time;
+
+        // Step 3: Navigate to ProgressScreen
+        navigationRef.current.navigate('ProgressScreen', { Time: walletTime });
+
+      } catch (err) {
+        console.warn('[SMS] Processing error:', err);
+      }
     });
   }, []);
 
@@ -108,27 +154,7 @@ const PayUScreen = () => {
     }
     return () => stopSmsListener();
   }, [isFocused]);
-  // ─────────────────────────────────────────────────────────────────────────
-
-  const handleShare = async () => {
-    if (!viewShotRef.current) {
-      Alert.alert('Error', 'QR preview is not available yet.');
-      return;
-    }
-
-    try {
-      const uri = await viewShotRef.current.capture();
-
-      await Share.open({
-        url: uri,
-        type: 'image/png',
-        failOnCancel: false,
-      });
-    } catch (shareError) {
-      console.error('QR share error:', shareError);
-      Alert.alert('Error', 'Unable to share QR code. Please try again.');
-    }
-  };
+  // ──────────────────────────────────────────────────────────────────────────
 
   // Fetch bank list on screen focus
   useEffect(() => {
@@ -141,20 +167,15 @@ const PayUScreen = () => {
           userData.location || null
         );
 
-        console.log('Bank List Response:', response.data);
-
         if (response.data.STATUSCODE === '1' && response.data.MESSAGE === 'SUCCESS') {
           const activeUpibanks = (response.data.BANKLIST as BankItem[]).filter((bank: BankItem) => {
             const hasImage = typeof bank.images === 'string' && bank.images.trim().length > 0;
             return bank.IsUpiActive === 1 && hasImage;
           });
           setBankList(activeUpibanks);
-
-          if (activeUpibanks.length > 0) {
-            setSelectedBank(activeUpibanks[0]);
-          } else {
-            setSelectedBank(null);
-          }
+          const firstBank = activeUpibanks.length > 0 ? activeUpibanks[0] : null;
+          setSelectedBank(firstBank);
+          selectedBankRef.current = firstBank;
         } else {
           Alert.alert('Error', 'Failed to load bank list');
         }
@@ -165,25 +186,20 @@ const PayUScreen = () => {
       }
     };
 
-    if (isFocused) {
-      loadBankList();
-    }
+    if (isFocused) loadBankList();
   }, [isFocused, userData.location, userData.tokenid]);
 
   const validateAmount = (value: string): boolean => {
     const numValue = parseFloat(value);
-    
+
     if (!value || value.trim() === '') {
       setError('Please enter an amount');
       return false;
     }
-    
     if (isNaN(numValue)) {
       setError('Please enter a valid number');
       return false;
     }
-
-    // Check against selected bank limits
     if (selectedBank) {
       const rawMin = selectedBank.MinAmount;
       const rawMax = selectedBank.MaxAmount;
@@ -194,43 +210,21 @@ const PayUScreen = () => {
         setError(`Minimum amount is ₹${minAmount}`);
         return false;
       }
-
       if (maxAmount !== null && numValue > maxAmount) {
         setError(`Maximum amount for ${selectedBank.Bank_name} is ₹${maxAmount}`);
         return false;
       }
     }
-    
     setError('');
     return true;
   };
 
-  const validateReference = (value: string): boolean => {
-    if (!value || value.trim() === '') {
-      setReferenceError('Please enter UTR / reference number');
-      return false;
-    }
-
-    if (value.trim().length < 6) {
-      setReferenceError('Please enter a valid UTR / reference number');
-      return false;
-    }
-
-    setReferenceError('');
-    return true;
-  };
-
   const handleAmountChange = (value: string) => {
-    // Allow only numbers and decimal point
     const sanitized = value.replace(/[^0-9.]/g, '');
-    
-    // Prevent multiple decimal points
     const parts = sanitized.split('.');
     const formatted = parts.length > 2 ? parts[0] + '.' + parts.slice(1).join('') : sanitized;
-    
     setAmount(formatted);
-    setSelectedQuickAmount(null); // Reset quick selection
-    
+    setSelectedQuickAmount(null);
     if (formatted) {
       validateAmount(formatted);
     } else {
@@ -244,110 +238,48 @@ const PayUScreen = () => {
     validateAmount(quickAmount.toString());
   };
 
-  const handleReferenceChange = (value: string) => {
-    const formatted = value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-    setReference(formatted);
-
-    if (formatted) {
-      validateReference(formatted);
-    } else {
-      setReferenceError('');
-    }
-  };
-
   const handlePayment = async () => {
-    if (!validateAmount(amount)) {
-      return;
-    }
-
+    if (!validateAmount(amount)) return;
     if (!selectedBank) {
       Alert.alert('Error', 'Please select a payment method');
       return;
     }
 
-    // Check if amount is within bank limits
-    const rawMin = selectedBank.MinAmount;
-    const rawMax = selectedBank.MaxAmount;
-    const minAmount = typeof rawMin === 'number' ? rawMin : rawMin ? parseFloat(rawMin) : 10;
-    const maxAmount = typeof rawMax === 'number' ? rawMax : rawMax ? parseFloat(rawMax) : null;
-
-    if (parseFloat(amount) < minAmount) {
-      Alert.alert(
-        'Error',
-        `Minimum amount is ₹${minAmount}`
-      );
-      return;
-    }
-
-    if (maxAmount !== null && parseFloat(amount) > maxAmount) {
-      Alert.alert(
-        'Error',
-        `Maximum amount for ${selectedBank.Bank_name} is ₹${maxAmount}`
-      );
-      return;
-    }
     setIsLoading(true);
-    await handleShare();
-    setIsLoading(false);
-  };
-
-  const handleSubmitReference = async () => {
-    if (!validateAmount(amount)) {
-      return;
-    }
-
-    if (!selectedBank) {
-      Alert.alert('Error', 'Please select a payment method');
-      return;
-    }
-
-    if (!validateReference(reference)) {
-      return;
-    }
-
-    const payload = {
-      Tokenid: userData.tokenid,
-      RequestTo: 'Admin',
-      Amount: amount,
-      SecAmt: null,
-      Mode: 4,
-      Bankid: selectedBank.Bankid,
-      WalletType: 1,
-      RefrenceNo: reference.trim(),
-      Remark: 'PayU UPI Payment',
-      Response: null,
-      Version: Platform.OS === 'android' ? Platform.Version.toString() : '1',
-      Location: userData.Location || userData.location || null,
-    };
-
     try {
-      setIsSubmittingReference(true);
-      const response = await BankService.PaymentRequest(payload);
-      navigation.navigate('ProgressScreen', { Time: response.data.Time });
-    } catch (submitError) {
-      console.error('Payment Request Error:', submitError);
-      Alert.alert('Error', 'Unable to submit UTR number. Please try again.');
+      // Step 1: Call StcPay API silently — registers the payment request
+      await BankService.StcPay(userData.tokenid, parseFloat(amount));
+
+      // Step 2: Share QR so user can pay via GPay / PhonePe etc.
+      if (viewShotRef.current) {
+        const uri = await viewShotRef.current.capture();
+        await Share.open({ url: uri, type: 'image/png', failOnCancel: false });
+      }
+
+      // Navigation to ProgressScreen happens automatically after SMS is
+      // received, WalletAutoMessage2 returns Success, and WalletRequest is called.
+
+    } catch (err) {
+      console.error('Payment Error:', err);
+      Alert.alert('Error', 'Unable to process payment. Please try again.');
     } finally {
-      setIsSubmittingReference(false);
+      setIsLoading(false);
     }
   };
 
   const isPaymentDisabled = !amount || !!error || parseFloat(amount) < 10 || isLoading || !selectedBank;
-  const isSubmitDisabled = !amount || !!error || !selectedBank || !reference || !!referenceError || isSubmittingReference || isLoading;
 
   return (
     <GradientLayout>
       <SafeAreaView style={styles.container}>
         <Header headingTitle="Pay Via UPI" />
-        
-        <ScrollView 
+
+        <ScrollView
           showsVerticalScrollIndicator={true}
           persistentScrollbar={true}
-          indicatorStyle="black"
           contentContainerStyle={styles.scrollContent}
         >
           <View style={styles.content}>
-            {/* Title */}
 
             {/* Amount Input */}
             <View style={styles.inputContainer}>
@@ -374,22 +306,6 @@ const PayUScreen = () => {
               )}
             </View>
 
-            <View style={styles.inputContainer}>
-              <Text style={styles.inputLabel}>Enter Reference Number</Text>
-              <View style={[styles.referenceInputWrapper, referenceError && styles.inputWrapperError]}>
-                <TextInput
-                  style={styles.referenceInput}
-                  placeholder="Enter Reference Number"
-                  placeholderTextColor="#999"
-                  value={reference}
-                  onChangeText={handleReferenceChange}
-                  autoCapitalize="characters"
-                  maxLength={30}
-                />
-              </View>
-              {referenceError ? <Text style={styles.errorText}>{referenceError}</Text> : null}
-            </View>
-
             {/* Quick Amount Buttons */}
             <View style={styles.quickAmountContainer}>
               <Text style={styles.quickAmountLabel}>Quick Select</Text>
@@ -404,12 +320,10 @@ const PayUScreen = () => {
                     onPress={() => handleQuickAmountSelect(quickAmount)}
                     activeOpacity={0.7}
                   >
-                    <Text
-                      style={[
-                        styles.quickAmountText,
-                        selectedQuickAmount === quickAmount && styles.quickAmountTextActive,
-                      ]}
-                    >
+                    <Text style={[
+                      styles.quickAmountText,
+                      selectedQuickAmount === quickAmount && styles.quickAmountTextActive,
+                    ]}>
                       ₹{quickAmount}
                     </Text>
                   </TouchableOpacity>
@@ -417,7 +331,7 @@ const PayUScreen = () => {
               </View>
             </View>
 
-            {/* Bank List Loading */}
+            {/* Bank List */}
             {bankListLoading ? (
               <View style={styles.loadingContainer}>
                 <ActivityIndicator size="large" color="#5856D6" />
@@ -429,12 +343,9 @@ const PayUScreen = () => {
               </View>
             ) : (
               <>
-                {/* Select Payment Method */}
                 <Text style={styles.bankSelectionLabel}>Select Payment Method</Text>
-
-                {/* Bank Cards */}
-                <ScrollView 
-                  horizontal 
+                <ScrollView
+                  horizontal
                   showsHorizontalScrollIndicator={false}
                   style={styles.bankCardsContainer}
                   contentContainerStyle={styles.bankCardsContent}
@@ -446,7 +357,7 @@ const PayUScreen = () => {
                         styles.bankCard,
                         selectedBank?.Bankid === bank.Bankid && styles.bankCardActive,
                       ]}
-                      onPress={() => setSelectedBank(bank)}
+                      onPress={() => { setSelectedBank(bank); selectedBankRef.current = bank; }}
                       activeOpacity={0.8}
                     >
                       {bank.images && (
@@ -461,7 +372,7 @@ const PayUScreen = () => {
                   ))}
                 </ScrollView>
 
-                {/* Hidden ViewShot for capturing selected bank QR */}
+                {/* Hidden ViewShot for QR sharing */}
                 {selectedBank?.images && (
                   <ViewShot ref={viewShotRef} options={{ format: 'png', quality: 1 }}>
                     <View style={styles.qrPreviewContainer}>
@@ -476,12 +387,9 @@ const PayUScreen = () => {
               </>
             )}
 
-            {/* Payment Button */}
+            {/* Pay Button */}
             <TouchableOpacity
-              style={[
-                styles.paymentButton,
-                isPaymentDisabled && styles.paymentButtonDisabled,
-              ]}
+              style={[styles.paymentButton, isPaymentDisabled && styles.paymentButtonDisabled]}
               onPress={handlePayment}
               disabled={isPaymentDisabled}
               activeOpacity={0.8}
@@ -493,33 +401,18 @@ const PayUScreen = () => {
                   <Text style={styles.paymentButtonText}>
                     {amount ? `Pay ₹${amount}` : 'Enter Amount to Continue'}
                   </Text>
-                  <Text style={styles.paymentButtonSubtext}>
-                    via UPI
-                  </Text>
+                  <Text style={styles.paymentButtonSubtext}>via UPI</Text>
                 </>
               )}
             </TouchableOpacity>
 
-            <View style={styles.submitButtonContainer}>
-              <CustomButton
-                title={isSubmittingReference ? 'Submitting...' : 'Submit UTR'}
-                onPress={handleSubmitReference}
-                disabled={isSubmitDisabled}
-              />
+            {/* Info */}
+            <View style={styles.infoContainer}>
+              <Text style={styles.infoText}>• Amount limits vary by payment method</Text>
+              <Text style={styles.infoText}>• Money will be added to your wallet after approval</Text>
+              <Text style={styles.infoText}>• Secure UPI payment gateway</Text>
             </View>
 
-            {/* Info Text */}
-            <View style={styles.infoContainer}>
-              <Text style={styles.infoText}>
-                • Amount limits vary by payment method
-              </Text>
-              <Text style={styles.infoText}>
-                • Money will be added to your wallet instantly
-              </Text>
-              <Text style={styles.infoText}>
-                • Secure UPI payment gateway
-              </Text>
-            </View>
           </View>
         </ScrollView>
       </SafeAreaView>
@@ -540,16 +433,6 @@ const styles = StyleSheet.create({
   content: {
     flex: 1,
   },
-  title: {
-    fontSize: moderateScale(24),
-    fontWeight: 'bold',
-    color: '#1a1a1a',
-    marginTop: verticalScale(8),
-    marginBottom: verticalScale(20),
-    textAlign: 'center',
-  },
-  
-  // Input Styles
   inputContainer: {
     marginBottom: verticalScale(20),
   },
@@ -591,36 +474,11 @@ const styles = StyleSheet.create({
     padding: 0,
     paddingVertical: verticalScale(10),
   },
-  referenceInputWrapper: {
-    backgroundColor: '#fff',
-    borderRadius: moderateScale(12),
-    borderWidth: 2,
-    borderColor: '#e0e0e0',
-    paddingHorizontal: horizontalScale(16),
-    elevation: 2,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.1,
-    shadowRadius: 4,
-  },
-  referenceInput: {
-    fontSize: moderateScale(16),
-    fontWeight: '600',
-    color: '#1a1a1a',
-    paddingVertical: verticalScale(14),
-  },
   errorText: {
     color: '#ff3b30',
     fontSize: moderateScale(12),
     marginTop: verticalScale(4),
     marginLeft: horizontalScale(8),
-  },
-  referenceHintText: {
-    color: '#666',
-    fontSize: moderateScale(11),
-    marginTop: verticalScale(6),
-    marginLeft: horizontalScale(8),
-    lineHeight: moderateScale(16),
   },
   limitText: {
     color: '#0066cc',
@@ -629,8 +487,6 @@ const styles = StyleSheet.create({
     marginLeft: horizontalScale(8),
     fontWeight: '500',
   },
-  
-  // Quick Amount Styles
   quickAmountContainer: {
     marginBottom: verticalScale(10),
   },
@@ -673,8 +529,6 @@ const styles = StyleSheet.create({
   quickAmountTextActive: {
     color: '#fff',
   },
-  
-  // Payment Button Styles
   paymentButton: {
     backgroundColor: '#5856D6',
     borderRadius: moderateScale(12),
@@ -705,11 +559,6 @@ const styles = StyleSheet.create({
     color: '#fff',
     opacity: 0.9,
   },
-  submitButtonContainer: {
-    marginBottom: verticalScale(20),
-  },
-
-  // Loading & Error Styles
   loadingContainer: {
     alignItems: 'center',
     justifyContent: 'center',
@@ -731,14 +580,11 @@ const styles = StyleSheet.create({
     fontSize: moderateScale(14),
     color: '#999',
   },
-
-  // Bank Selection Styles
   bankSelectionLabel: {
     fontSize: moderateScale(15),
     fontWeight: '600',
     color: '#333',
     marginBottom: verticalScale(12),
-    // marginTop: verticalScale(20),
   },
   bankCardsContainer: {
     marginBottom: verticalScale(16),
@@ -778,39 +624,6 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     marginBottom: verticalScale(4),
   },
-  bankHolder: {
-    fontSize: moderateScale(11),
-    color: '#666',
-    textAlign: 'center',
-    marginBottom: verticalScale(6),
-  },
-
-  // Selected Bank Info Styles
-  selectedBankInfo: {
-    backgroundColor: '#f0f7ff',
-    borderRadius: moderateScale(10),
-    padding: horizontalScale(12),
-    marginBottom: verticalScale(20),
-    borderLeftWidth: 4,
-    borderLeftColor: '#5856D6',
-  },
-  selectedBankLabel: {
-    fontSize: moderateScale(12),
-    color: '#999',
-    marginBottom: verticalScale(4),
-  },
-  selectedBankName: {
-    fontSize: moderateScale(14),
-    fontWeight: '600',
-    color: '#333',
-  },
-  selectedBankHolder: {
-    fontSize: moderateScale(12),
-    color: '#666',
-    marginTop: verticalScale(4),
-  },
-  
-  // Info Styles
   infoContainer: {
     backgroundColor: '#f8f9fa',
     borderRadius: moderateScale(10),
